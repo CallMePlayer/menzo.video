@@ -111,7 +111,49 @@
       cursor: crosshair;
     }
 
-    .hint, #status, #slateStatus {
+    .cam-preview {
+      display: block;
+      width: 100%;
+      max-height: 55vh;
+      margin-top: 12px;
+      background: #000;
+      border: 1px solid #354150;
+      border-radius: 10px;
+      object-fit: contain;
+    }
+    .cam-preview.mirrored { transform: scaleX(-1); }
+    .rec-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-variant-numeric: tabular-nums;
+      color: #fff;
+      font-weight: 700;
+    }
+    .rec-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #ff2b4a;
+      animation: recPulse 1s infinite;
+    }
+    @keyframes recPulse { 50% { opacity: .25; } }
+    .button-link {
+      display: inline-block;
+      color: #f4f7fb;
+      text-decoration: none;
+      border: 1px solid #465363;
+      border-radius: 7px;
+      padding: 8px 14px;
+    }
+    .check-label {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+    }
+    .check-label input { width: auto; min-width: 0; }
+
+    .hint, #status, #slateStatus, #recStatus {
       color: #aebaca;
       font-size: .88rem;
       margin: 10px 0 0;
@@ -540,6 +582,52 @@
       <button id="fullscreenButton">Fullscreen slate</button>
     </div>
     <p id="slateStatus">Load an audio file, then clap to mark and play the loop.</p>
+    </div>
+  </section>
+
+  <section class="panel" id="videoPanel">
+    <h2>Video recording</h2>
+    <p class="hint" style="margin-top:0">
+      Record the camera with the song and clap sound built into the video. Nothing is uploaded; the video stays on your device until you save it.
+    </p>
+    <div class="controls">
+      <button id="camStartButton">Start camera</button>
+      <button id="camSwitchButton" disabled>Switch camera</button>
+      <button id="recStartButton" class="primary" disabled>Record</button>
+      <button id="recStopButton" class="danger" disabled>Stop recording</button>
+      <span id="recBadge" class="rec-badge hidden"><span class="rec-dot"></span><span id="recTimer">00:00</span></span>
+    </div>
+    <div class="controls" style="margin-top:10px">
+      <label class="check-label">
+        <input id="recAutoCheckbox" type="checkbox" checked>
+        Start recording when I press CLAP &amp; PLAY LOOP
+      </label>
+      <label class="check-label">
+        <input id="recMicCheckbox" type="checkbox">
+        Also record the microphone
+      </label>
+    </div>
+    <div class="controls" style="margin-top:10px">
+      <label>
+        Audio sync offset (ms)
+        <input id="recOffsetInput" type="number" min="-500" max="1000" step="10" value="0">
+      </label>
+      <label class="check-label">
+        <input id="recAutoLatencyCheckbox" type="checkbox" checked>
+        Also compensate for this device&rsquo;s speaker delay
+      </label>
+    </div>
+    <p class="hint" style="margin-top:6px">
+      Lip sync off? If the song sounds <strong>early</strong> in the saved video, raise the offset (try +100). If it sounds <strong>late</strong>, lower it. This only changes the recorded video, not what you hear while performing.
+    </p>
+    <video id="camPreview" class="cam-preview hidden" playsinline muted></video>
+    <p id="recStatus">Tap Start camera to begin.</p>
+    <div id="recResult" class="hidden">
+      <video id="recPlayback" class="cam-preview" controls playsinline></video>
+      <div class="controls" style="margin-top:10px">
+        <a id="recDownload" class="button-link primary" download>Save video</a>
+        <button id="recShare" class="hidden" type="button">Share</button>
+      </div>
     </div>
   </section>
 
@@ -1069,7 +1157,7 @@
     sourceNode.loop = true;
     sourceNode.loopStart = bounds.start;
     sourceNode.loopEnd = bounds.end;
-    sourceNode.connect(audioContext.destination);
+    sourceNode.connect(getOutput());
 
     playbackOrigin = position;
     playbackStartedAt = audioContext.currentTime;
@@ -1508,7 +1596,7 @@
 
     noise.connect(filter);
     filter.connect(gain);
-    gain.connect(audioContext.destination);
+    gain.connect(getOutput());
     noise.start();
   }
 
@@ -1544,11 +1632,15 @@
       ? `Slate marked at ${syncTimecode} (frame ${syncFrame}). Scene set to “${marker.name}”. Take will increase after each loop.`
       : `Slate marked at ${syncTimecode} (frame ${syncFrame}). Take will increase after each loop.`;
 
+    setAudioSession("playback");
     if (audioContext.state === "suspended") {
       await audioContext.resume();
     }
 
     slateSessionActive = true;
+    if (recAutoCheckbox.checked && cameraStream && !mediaRecorder) {
+      try { await startRecording(); } catch (error) { console.error(error); }
+    }
     try {
       await animateClap();
       await startPlayback(syncPosition);
@@ -1557,6 +1649,269 @@
       slatePlayButton.disabled = false;
     }
   }
+
+
+  // ---------- Video recording (camera + song/clap audio) ----------
+  const camPreview = $("camPreview");
+  const camStartButton = $("camStartButton");
+  const camSwitchButton = $("camSwitchButton");
+  const recStartButton = $("recStartButton");
+  const recStopButton = $("recStopButton");
+  const recAutoCheckbox = $("recAutoCheckbox");
+  const recMicCheckbox = $("recMicCheckbox");
+  const recStatus = $("recStatus");
+  const recBadge = $("recBadge");
+  const recTimer = $("recTimer");
+  const recResult = $("recResult");
+  const recPlayback = $("recPlayback");
+  const recDownload = $("recDownload");
+  const recShare = $("recShare");
+  const recOffsetInput = $("recOffsetInput");
+  const recAutoLatencyCheckbox = $("recAutoLatencyCheckbox");
+
+  try {
+    const savedOffset = localStorage.getItem("menzoRecOffsetMs");
+    if (savedOffset !== null) recOffsetInput.value = savedOffset;
+    const savedAuto = localStorage.getItem("menzoRecAutoLatency");
+    if (savedAuto !== null) recAutoLatencyCheckbox.checked = savedAuto === "1";
+  } catch (error) {}
+  recOffsetInput.addEventListener("change", () => {
+    try { localStorage.setItem("menzoRecOffsetMs", recOffsetInput.value); } catch (error) {}
+  });
+  recAutoLatencyCheckbox.addEventListener("change", () => {
+    try { localStorage.setItem("menzoRecAutoLatency", recAutoLatencyCheckbox.checked ? "1" : "0"); } catch (error) {}
+  });
+
+  function applyRecordingDelay() {
+    const auto = recAutoLatencyCheckbox.checked
+      ? ((audioContext.outputLatency || 0) + (audioContext.baseLatency || 0)) * 1000
+      : 0;
+    const manual = Number(recOffsetInput.value) || 0;
+    const totalMs = Math.min(2000, Math.max(0, auto + manual));
+    recDelay.delayTime.value = totalMs / 1000;
+    return Math.round(totalMs);
+  }
+
+  let outputBus = null;
+  let recDest = null;
+  let recDelay = null;
+  let cameraStream = null;
+  let cameraFacing = "user";
+  let mediaRecorder = null;
+  let recChunks = [];
+  let recName = "menzo-video";
+  let recStartedAt = 0;
+  let recTimerId = null;
+  let micStream = null;
+  let micSource = null;
+  let recBlobUrl = null;
+  let recFile = null;
+  let wakeLock = null;
+
+  // Everything you hear (song and clap) goes through this bus, so the same
+  // audio can also be mixed into the video recording.
+  function setAudioSession(type) {
+    try { if (navigator.audioSession) navigator.audioSession.type = type; } catch (error) {}
+  }
+
+  function getOutput() {
+    if (!audioContext) return null;
+    if (!outputBus) {
+      outputBus = audioContext.createGain();
+      outputBus.connect(audioContext.destination);
+      recDest = audioContext.createMediaStreamDestination();
+      // The recorded copy of the song goes through a delay so it can be lined
+      // up with the camera. The speakers are not delayed.
+      recDelay = audioContext.createDelay(2);
+      outputBus.connect(recDelay);
+      recDelay.connect(recDest);
+    }
+    return outputBus;
+  }
+
+  function pickRecorderMime() {
+    if (!window.MediaRecorder) return "";
+    const types = [
+      "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+      "video/mp4",
+      "video/webm;codecs=vp9,opus",
+      "video/webm;codecs=vp8,opus",
+      "video/webm"
+    ];
+    return types.find(t => MediaRecorder.isTypeSupported(t)) || "";
+  }
+
+  function safeName(text) {
+    return String(text || "").trim().replace(/[^\w\-]+/g, "_").replace(/^_+|_+$/g, "");
+  }
+
+  function buildRecordingName() {
+    const parts = [
+      safeName($("productionInput").value) || "menzo-video",
+      safeName($("sceneInput").value),
+      "take" + (Number($("takeInput").value) || 1)
+    ].filter(Boolean);
+    return parts.join("_");
+  }
+
+  function updateRecordingButtons() {
+    const recording = !!mediaRecorder;
+    camSwitchButton.disabled = !cameraStream || recording;
+    camStartButton.textContent = cameraStream ? "Stop camera" : "Start camera";
+    camStartButton.disabled = recording;
+    recStartButton.disabled = !cameraStream || recording;
+    recStopButton.disabled = !recording;
+    recBadge.classList.toggle("hidden", !recording);
+  }
+
+  async function startCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      recStatus.textContent = "Video recording isn't supported in this browser.";
+      return;
+    }
+    stopCameraStream();
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: cameraFacing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false
+      });
+      camPreview.srcObject = cameraStream;
+      camPreview.classList.remove("hidden");
+      camPreview.classList.toggle("mirrored", cameraFacing === "user");
+      await camPreview.play().catch(() => {});
+      recStatus.textContent = "Camera ready. Press Record, or CLAP & PLAY LOOP to record with the clap.";
+    } catch (error) {
+      cameraStream = null;
+      recStatus.textContent = error && error.name === "NotAllowedError"
+        ? "Camera permission was denied. Allow camera access in your browser or Android settings, then try again."
+        : `Couldn't start the camera: ${error && error.message ? error.message : error}`;
+    }
+    updateRecordingButtons();
+  }
+
+  function stopCameraStream() {
+    if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
+    cameraStream = null;
+    camPreview.srcObject = null;
+    camPreview.classList.add("hidden");
+  }
+
+  async function startRecording() {
+    if (!cameraStream || mediaRecorder) return false;
+
+    if (!audioContext) {
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (audioContext.state === "suspended") await audioContext.resume();
+    getOutput();
+    setAudioSession(recMicCheckbox.checked ? "play-and-record" : "playback");
+    const delayMs = applyRecordingDelay();
+
+    if (recMicCheckbox.checked) {
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
+        micSource = audioContext.createMediaStreamSource(micStream);
+        micSource.connect(recDest);
+      } catch (error) {
+        recStatus.textContent = "Microphone unavailable, recording without it.";
+      }
+    }
+
+    const tracks = [...cameraStream.getVideoTracks(), ...recDest.stream.getAudioTracks()];
+    const mime = pickRecorderMime();
+    try {
+      mediaRecorder = new MediaRecorder(new MediaStream(tracks), {
+        ...(mime ? { mimeType: mime } : {}),
+        videoBitsPerSecond: 8000000,
+        audioBitsPerSecond: 192000
+      });
+    } catch (error) {
+      mediaRecorder = null;
+      recStatus.textContent = `Couldn't start recording: ${error.message}`;
+      return false;
+    }
+
+    recChunks = [];
+    recName = buildRecordingName();
+    mediaRecorder.ondataavailable = event => {
+      if (event.data && event.data.size) recChunks.push(event.data);
+    };
+    mediaRecorder.onstop = finishRecording;
+    mediaRecorder.start(1000);
+
+    recStartedAt = Date.now();
+    recTimer.textContent = "00:00";
+    recTimerId = setInterval(() => {
+      const sec = Math.floor((Date.now() - recStartedAt) / 1000);
+      recTimer.textContent = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+    }, 500);
+
+    try {
+      if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen");
+    } catch (error) {}
+
+    recResult.classList.add("hidden");
+    recStatus.textContent = `Recording… the song and clap are going into the video (audio delayed ${delayMs} ms to match the camera). Stop recording also stops the loop. Keep this screen open.`;
+    updateRecordingButtons();
+    return true;
+  }
+
+  function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+  }
+
+  function finishRecording() {
+    clearInterval(recTimerId);
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    if (micSource) { micSource.disconnect(); micSource = null; }
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+
+    const type = (mediaRecorder && mediaRecorder.mimeType) || "video/webm";
+    mediaRecorder = null;
+
+    const blob = new Blob(recChunks, { type });
+    recChunks = [];
+    updateRecordingButtons();
+
+  if (!window.isSecureContext) {
+    camStartButton.disabled = true;
+    recStatus.textContent = "Camera recording and installing need a secure (https) address. You're on " + location.origin + ". Open the https version of this app instead.";
+  }
+
+    if (!blob.size) {
+      recStatus.textContent = "Nothing was recorded.";
+      return;
+    }
+
+    const ext = type.includes("mp4") ? "mp4" : "webm";
+    if (recBlobUrl) URL.revokeObjectURL(recBlobUrl);
+    recBlobUrl = URL.createObjectURL(blob);
+    recFile = new File([blob], `${recName}.${ext}`, { type });
+
+    recPlayback.src = recBlobUrl;
+    recDownload.href = recBlobUrl;
+    recDownload.download = recFile.name;
+    recShare.classList.toggle("hidden", !(navigator.canShare && navigator.canShare({ files: [recFile] })));
+    recResult.classList.remove("hidden");
+    recStatus.textContent = `Saved as ${recFile.name} (${(blob.size / 1048576).toFixed(1)} MB). Tap Save video to keep it. It is lost if you close the app first.`;
+  }
+
+  camStartButton.addEventListener("click", () => {
+    if (cameraStream) { stopCameraStream(); updateRecordingButtons(); recStatus.textContent = "Camera stopped."; }
+    else startCamera();
+  });
+  camSwitchButton.addEventListener("click", () => {
+    cameraFacing = cameraFacing === "user" ? "environment" : "user";
+    startCamera();
+  });
+  recStartButton.addEventListener("click", () => startRecording());
+  recStopButton.addEventListener("click", handleStop);
+  recShare.addEventListener("click", () => {
+    if (recFile) navigator.share({ files: [recFile], title: recFile.name }).catch(() => {});
+  });
+  updateRecordingButtons();
 
   function isNativeFullscreen() {
     return document.fullscreenElement === slateStage
@@ -1613,6 +1968,7 @@
   });
 
   function handleStop() {
+    stopRecording();
     if (!audioBuffer) return;
     stopPlayback();
     slateStatus.textContent = "Stopped.";
@@ -1873,10 +2229,25 @@
   requestAnimationFrame(animationFrame);
 })();
 </script>
+<p style="text-align:center;margin:24px 0 8px;font-size:.8rem;opacity:.7"><a href="privacy.html" style="color:inherit">Privacy Policy</a></p>
 <script>
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").catch(err => console.warn("SW registration failed:", err));
+    navigator.serviceWorker.register("sw.js")
+      .then(() => navigator.serviceWorker.ready)
+      .then(() => {
+        let seen = false;
+        try { seen = localStorage.getItem("menzoOfflineReady") === "1"; } catch (e) {}
+        if (seen) return;
+        try { localStorage.setItem("menzoOfflineReady", "1"); } catch (e) {}
+        const pill = document.createElement("div");
+        pill.textContent = "\u2713 Ready to use offline";
+        pill.style.cssText = "position:fixed;left:50%;bottom:calc(16px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:#1e7f4f;color:#fff;font:600 .85rem system-ui,sans-serif;padding:8px 14px;border-radius:999px;z-index:9999;box-shadow:0 4px 14px rgba(0,0,0,.4);transition:opacity .5s";
+        document.body.appendChild(pill);
+        setTimeout(() => { pill.style.opacity = "0"; }, 3500);
+        setTimeout(() => pill.remove(), 4200);
+      })
+      .catch(err => console.warn("SW registration failed:", err));
   });
 }
 </script>

@@ -1,10 +1,11 @@
 // Bump CACHE_VERSION whenever you change any cached file.
-const CACHE_VERSION = "menzo-video-v6";
+const CACHE_VERSION = "menzo-video-v10";
 const ASSETS = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
   "./favicon.ico",
+  "./privacy.html",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
   "./icons/icon-maskable-512.png",
