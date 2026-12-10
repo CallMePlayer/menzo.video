@@ -220,6 +220,32 @@
     .slate-stage {
       margin: 16px 0 0;
       padding-top: 20px;
+      position: relative;
+    }
+    .cam-wrap { position: relative; }
+    .countdown-overlay {
+      display: none;
+      position: absolute;
+      inset: 0;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      color: #fff;
+      font-weight: 800;
+      font-size: min(34vh, 45vw);
+      line-height: 1;
+      text-shadow: 0 4px 28px rgba(0, 0, 0, .85);
+      background: rgba(0, 0, 0, .45);
+      pointer-events: none;
+      z-index: 20;
+    }
+    .countdown-overlay.show { display: flex; }
+    .countdown-overlay small {
+      font-size: min(5vh, 7vw);
+      font-weight: 600;
+      margin-top: 8px;
+      letter-spacing: .08em;
+      text-transform: uppercase;
     }
 
     .slate-board {
@@ -536,6 +562,7 @@
     </div>
 
     <div class="slate-stage" id="slateStage">
+    <div class="countdown-overlay" aria-hidden="true"></div>
     <div class="slate-board" id="slateBoard" aria-label="Film slate preview">
       <div class="clapper" id="clapper" aria-hidden="true">
         <div class="clapper-arm"></div>
@@ -609,6 +636,32 @@
     </div>
     <div class="controls" style="margin-top:10px">
       <label>
+        Video shape
+        <select id="recShapeSelect">
+          <option value="horizontal">Horizontal (16:9)</option>
+          <option value="vertical">Vertical (9:16)</option>
+        </select>
+      </label>
+      <span class="hint" style="margin:0;align-self:end">For vertical on a phone or tablet, hold it upright. On a computer the picture is cropped to fit.</span>
+    </div>
+    <div class="controls" style="margin-top:10px">
+      <label>
+        Countdown before recording
+        <select id="recCountdownSelect">
+          <option value="off">Off</option>
+          <option value="3">3 seconds (beeps)</option>
+          <option value="7">7 seconds (beeps)</option>
+          <option value="1m">1 measure (metronome)</option>
+          <option value="2m">2 measures (metronome)</option>
+        </select>
+      </label>
+      <label class="check-label">
+        <input id="recStopAtLoopEndCheckbox" type="checkbox" checked>
+        Stop recording at the end of the loop
+      </label>
+    </div>
+    <div class="controls" style="margin-top:10px">
+      <label>
         Audio sync offset (ms)
         <input id="recOffsetInput" type="number" min="-500" max="1000" step="10" value="0">
       </label>
@@ -620,7 +673,10 @@
     <p class="hint" style="margin-top:6px">
       Lip sync off? If the song sounds <strong>early</strong> in the saved video, raise the offset (try +100). If it sounds <strong>late</strong>, lower it. This only changes the recorded video, not what you hear while performing.
     </p>
-    <video id="camPreview" class="cam-preview hidden" playsinline muted></video>
+    <div class="cam-wrap">
+      <video id="camPreview" class="cam-preview hidden" playsinline muted></video>
+      <div class="countdown-overlay" aria-hidden="true"></div>
+    </div>
     <p id="recStatus">Tap Start camera to begin.</p>
     <div id="recResult" class="hidden">
       <video id="recPlayback" class="cam-preview" controls playsinline></video>
@@ -1183,6 +1239,7 @@
   }
 
   function stopPlayback() {
+    clearLoopEndTimer();
     const bounds = getLoopBounds();
     pausedPosition = bounds.start;
     isPlaying = false;
@@ -1637,13 +1694,27 @@
       await audioContext.resume();
     }
 
+    const willRecord = recAutoCheckbox.checked && cameraStream && !mediaRecorder;
+    if (willRecord && recCountdownSelect.value !== "off") {
+      const finished = await runCountdown();
+      if (!finished) {
+        isClapping = false;
+        slatePlayButton.disabled = false;
+        slateStopButton.disabled = !isPlaying;
+        slateStatus.textContent = "Countdown cancelled.";
+        recStatus.textContent = "Countdown cancelled.";
+        return;
+      }
+    }
+
     slateSessionActive = true;
-    if (recAutoCheckbox.checked && cameraStream && !mediaRecorder) {
+    if (willRecord) {
       try { await startRecording(); } catch (error) { console.error(error); }
     }
     try {
       await animateClap();
       await startPlayback(syncPosition);
+      if (mediaRecorder && recStopAtLoopEndCheckbox.checked) armLoopEndStop();
     } finally {
       isClapping = false;
       slatePlayButton.disabled = false;
@@ -1697,6 +1768,15 @@
   let recDelay = null;
   let cameraStream = null;
   let cameraFacing = "user";
+  let camSource = null;
+  let videoOutStream = null;
+  let cropCanvas = null;
+  let cropRaf = null;
+  const recShapeSelect = $("recShapeSelect");
+  try {
+    const savedShape = localStorage.getItem("menzoRecShape");
+    if (savedShape) recShapeSelect.value = savedShape;
+  } catch (error) {}
   let mediaRecorder = null;
   let recChunks = [];
   let recName = "menzo-video";
@@ -1710,6 +1790,153 @@
 
   // Everything you hear (song and clap) goes through this bus, so the same
   // audio can also be mixed into the video recording.
+  const recCountdownSelect = $("recCountdownSelect");
+  const recStopAtLoopEndCheckbox = $("recStopAtLoopEndCheckbox");
+  let countdownActive = false;
+  let countdownCancelled = false;
+  let loopEndTimer = null;
+
+  try {
+    const savedCountdown = localStorage.getItem("menzoRecCountdown");
+    if (savedCountdown) recCountdownSelect.value = savedCountdown;
+    const savedStop = localStorage.getItem("menzoRecStopAtLoopEnd");
+    if (savedStop !== null) recStopAtLoopEndCheckbox.checked = savedStop === "1";
+  } catch (error) {}
+  recCountdownSelect.addEventListener("change", () => {
+    try { localStorage.setItem("menzoRecCountdown", recCountdownSelect.value); } catch (error) {}
+  });
+  recStopAtLoopEndCheckbox.addEventListener("change", () => {
+    try { localStorage.setItem("menzoRecStopAtLoopEnd", recStopAtLoopEndCheckbox.checked ? "1" : "0"); } catch (error) {}
+  });
+
+  function ensureAudioContext() {
+    if (!audioContext) {
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    return audioContext;
+  }
+
+  function showCountdown(text, sub) {
+    document.querySelectorAll(".countdown-overlay").forEach(el => {
+      if (text === null) {
+        el.classList.remove("show");
+        el.textContent = "";
+      } else {
+        el.classList.add("show");
+        el.textContent = text;
+        if (sub) {
+          const small = document.createElement("small");
+          small.textContent = sub;
+          el.appendChild(small);
+        }
+      }
+    });
+  }
+
+  function scheduleCountdownSound(time, accent, kind) {
+    const osc = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+    const length = kind === "click" ? 0.07 : 0.16;
+    osc.type = kind === "click" ? "square" : "sine";
+    osc.frequency.value = kind === "click" ? (accent ? 1500 : 1000) : (accent ? 1320 : 880);
+    gain.gain.setValueAtTime(0.0001, time);
+    gain.gain.exponentialRampToValueAtTime(accent ? 0.7 : 0.45, time + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.0001, time + length);
+    osc.connect(gain);
+    gain.connect(getOutput());
+    osc.start(time);
+    osc.stop(time + length + 0.02);
+  }
+
+  // Beeps each second (3 or 7 seconds) or metronome clicks (1 or 2 measures).
+  // Resolves true when the countdown finishes, false if it was cancelled.
+  async function runCountdown() {
+    const mode = recCountdownSelect.value;
+    if (mode === "off") return true;
+
+    ensureAudioContext();
+    if (audioContext.state === "suspended") await audioContext.resume();
+    getOutput();
+    setAudioSession("playback");
+
+    let beeps, interval, perMeasure = 0, kind;
+    if (mode === "3" || mode === "7") {
+      beeps = Number(mode);
+      interval = 1;
+      kind = "beep";
+    } else {
+      const measures = mode === "2m" ? 2 : 1;
+      perMeasure = Math.max(1, Math.round(Number(beatsInput.value) || 4));
+      beeps = measures * perMeasure;
+      interval = 60 / Math.max(1, Number(bpmInput.value) || 120);
+      kind = "click";
+    }
+
+    countdownActive = true;
+    countdownCancelled = false;
+    slateStopButton.disabled = false;
+    updateRecordingButtons();
+
+    const t0 = audioContext.currentTime + 0.15;
+    for (let i = 0; i < beeps; i++) {
+      const accent = perMeasure ? i % perMeasure === 0 : i === beeps - 1;
+      scheduleCountdownSound(t0 + i * interval, accent, kind);
+    }
+    const tGo = t0 + beeps * interval;
+
+    let lastShown = -2;
+    while (audioContext.currentTime < tGo) {
+      if (countdownCancelled) break;
+      const index = Math.floor((audioContext.currentTime - t0) / interval);
+      if (index !== lastShown && index >= 0 && index < beeps) {
+        lastShown = index;
+        if (perMeasure) {
+          const measureNumber = Math.floor(index / perMeasure) + 1;
+          showCountdown(String(index % perMeasure + 1), `Measure ${measureNumber} of ${beeps / perMeasure}`);
+        } else {
+          showCountdown(String(beeps - index));
+        }
+        recStatus.textContent = "Get ready…";
+      }
+      await wait(15);
+    }
+
+    showCountdown(null);
+    countdownActive = false;
+    updateRecordingButtons();
+    return !countdownCancelled;
+  }
+
+  function clearLoopEndTimer() {
+    if (loopEndTimer) {
+      clearInterval(loopEndTimer);
+      loopEndTimer = null;
+    }
+  }
+
+  // Ends the take when the loop finishes one pass: the loop stops exactly on
+  // time, and the recording is closed a moment later so the delayed audio in
+  // the video isn't cut short.
+  function armLoopEndStop() {
+    clearLoopEndTimer();
+    if (!sourceNode || !isPlaying) return;
+    const bounds = getLoopBounds();
+    const endAt = playbackStartedAt + (bounds.end - playbackOrigin);
+    try { sourceNode.stop(endAt); } catch (_) {}
+
+    loopEndTimer = setInterval(() => {
+      if (audioContext.currentTime < endAt) return;
+      clearLoopEndTimer();
+      const alreadyBumped = loopWrapCount >= 1;
+      const delayMs = recDelay ? recDelay.delayTime.value * 1000 : 0;
+      const recorder = mediaRecorder;
+      stopPlayback();
+      if (!alreadyBumped) bumpTake(1);
+      slateStatus.textContent = `Loop finished. Ready for take ${$("takeInput").value}.`;
+      setTimeout(() => { if (mediaRecorder && mediaRecorder === recorder) stopRecording(); }, delayMs + 250);
+    }, 15);
+  }
+
   function setAudioSession(type) {
     try { if (navigator.audioSession) navigator.audioSession.type = type; } catch (error) {}
   }
@@ -1759,8 +1986,9 @@
     camSwitchButton.disabled = !cameraStream || recording;
     camStartButton.textContent = cameraStream ? "Stop camera" : "Start camera";
     camStartButton.disabled = recording;
-    recStartButton.disabled = !cameraStream || recording;
-    recStopButton.disabled = !recording;
+    recShapeSelect.disabled = recording;
+    recStartButton.disabled = !cameraStream || recording || countdownActive;
+    recStopButton.disabled = !recording && !countdownActive;
     recBadge.classList.toggle("hidden", !recording);
   }
 
@@ -1771,11 +1999,38 @@
     }
     stopCameraStream();
     try {
+      const vertical = recShapeSelect.value === "vertical";
       cameraStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: cameraFacing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        video: {
+          facingMode: { ideal: cameraFacing },
+          width: { ideal: vertical ? 1080 : 1920 },
+          height: { ideal: vertical ? 1920 : 1080 },
+          aspectRatio: { ideal: vertical ? 9 / 16 : 16 / 9 }
+        },
         audio: false
       });
-      camPreview.srcObject = cameraStream;
+
+      // Read the real picture size from a hidden video element.
+      camSource = document.createElement("video");
+      camSource.muted = true;
+      camSource.playsInline = true;
+      camSource.srcObject = cameraStream;
+      await camSource.play().catch(() => {});
+      if (!camSource.videoWidth) {
+        await new Promise(resolve => {
+          camSource.onloadedmetadata = resolve;
+          setTimeout(resolve, 1500);
+        });
+      }
+      const cameraIsVertical = camSource.videoHeight > camSource.videoWidth;
+
+      if (!camSource.videoWidth || cameraIsVertical === vertical) {
+        videoOutStream = cameraStream;
+      } else {
+        videoOutStream = startCropLoop(vertical);
+      }
+
+      camPreview.srcObject = videoOutStream;
       camPreview.classList.remove("hidden");
       camPreview.classList.toggle("mirrored", cameraFacing === "user");
       await camPreview.play().catch(() => {});
@@ -1789,7 +2044,48 @@
     updateRecordingButtons();
   }
 
+  // When the camera can't give the shape you chose (a laptop webcam for
+  // vertical video, for example), crop the centre of the picture to fit.
+  function startCropLoop(vertical) {
+    const width = vertical ? 1080 : 1920;
+    const height = vertical ? 1920 : 1080;
+    cropCanvas = document.createElement("canvas");
+    cropCanvas.width = width;
+    cropCanvas.height = height;
+    const ctx = cropCanvas.getContext("2d");
+    let last = 0;
+
+    const draw = time => {
+      cropRaf = requestAnimationFrame(draw);
+      if (time - last < 33) return;
+      last = time;
+      const sw = camSource.videoWidth;
+      const sh = camSource.videoHeight;
+      if (!sw || !sh) return;
+      const targetAspect = width / height;
+      let sx = 0, sy = 0, sWidth = sw, sHeight = sh;
+      if (sw / sh > targetAspect) {
+        sWidth = sh * targetAspect;
+        sx = (sw - sWidth) / 2;
+      } else {
+        sHeight = sw / targetAspect;
+        sy = (sh - sHeight) / 2;
+      }
+      ctx.drawImage(camSource, sx, sy, sWidth, sHeight, 0, 0, width, height);
+    };
+    cropRaf = requestAnimationFrame(draw);
+    return cropCanvas.captureStream(30);
+  }
+
   function stopCameraStream() {
+    if (cropRaf) cancelAnimationFrame(cropRaf);
+    cropRaf = null;
+    if (videoOutStream && videoOutStream !== cameraStream) {
+      videoOutStream.getTracks().forEach(track => track.stop());
+    }
+    videoOutStream = null;
+    cropCanvas = null;
+    if (camSource) { camSource.srcObject = null; camSource = null; }
     if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
     cameraStream = null;
     camPreview.srcObject = null;
@@ -1799,9 +2095,7 @@
   async function startRecording() {
     if (!cameraStream || mediaRecorder) return false;
 
-    if (!audioContext) {
-      audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    }
+    ensureAudioContext();
     if (audioContext.state === "suspended") await audioContext.resume();
     getOutput();
     setAudioSession(recMicCheckbox.checked ? "play-and-record" : "playback");
@@ -1819,7 +2113,7 @@
       }
     }
 
-    const tracks = [...cameraStream.getVideoTracks(), ...recDest.stream.getAudioTracks()];
+    const tracks = [...(videoOutStream || cameraStream).getVideoTracks(), ...recDest.stream.getAudioTracks()];
     const mime = pickRecorderMime();
     try {
       mediaRecorder = new MediaRecorder(new MediaStream(tracks), {
@@ -1902,11 +2196,26 @@
     if (cameraStream) { stopCameraStream(); updateRecordingButtons(); recStatus.textContent = "Camera stopped."; }
     else startCamera();
   });
+  recShapeSelect.addEventListener("change", () => {
+    try { localStorage.setItem("menzoRecShape", recShapeSelect.value); } catch (error) {}
+    if (cameraStream && !mediaRecorder) startCamera();
+  });
   camSwitchButton.addEventListener("click", () => {
     cameraFacing = cameraFacing === "user" ? "environment" : "user";
     startCamera();
   });
-  recStartButton.addEventListener("click", () => startRecording());
+  recStartButton.addEventListener("click", async () => {
+    if (recCountdownSelect.value !== "off") {
+      recStartButton.disabled = true;
+      const finished = await runCountdown();
+      if (!finished) {
+        recStatus.textContent = "Countdown cancelled.";
+        updateRecordingButtons();
+        return;
+      }
+    }
+    await startRecording();
+  });
   recStopButton.addEventListener("click", handleStop);
   recShare.addEventListener("click", () => {
     if (recFile) navigator.share({ files: [recFile], title: recFile.name }).catch(() => {});
@@ -1968,6 +2277,8 @@
   });
 
   function handleStop() {
+    if (countdownActive) countdownCancelled = true;
+    clearLoopEndTimer();
     stopRecording();
     if (!audioBuffer) return;
     stopPlayback();
